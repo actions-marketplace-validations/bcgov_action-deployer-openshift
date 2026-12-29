@@ -99,16 +99,27 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Action moved
+      shell: bash
+      run: |
+        echo "::warning title=Action moved::This Action has moved to bcgov/actions-openshift/deployer. Update workflows to bcgov/actions-openshift/deployer (pin a release, not @main). Inputs are unchanged. See https://github.com/bcgov/actions-openshift/tree/main/deployer"
+
     - name: Context Diagnostics
       if: inputs.debug
       shell: bash
+      env:
+        DIAG_EVENT_NAME: ${{ github.event_name }}
+        DIAG_PULL_REQUEST: ${{ github.event.pull_request != '' }}
+        DIAG_BASE_REF: ${{ github.base_ref }}
+        DIAG_LITE_MODE: ${{ inputs.lite_mode }}
+        DIAG_DEBUG_MODE: ${{ inputs.debug }}
       run: |
         echo "---- CONTEXT DIAGNOSTICS ----"
-        echo "Event Name:   ${{ github.event_name }}"
-        echo "Pull Request: ${{ github.event.pull_request != '' }}"
-        echo "Base Ref:     ${{ github.base_ref }}"
-        echo "Lite Mode:    ${{ inputs.lite_mode }}"
-        echo "Debug Mode:   ${{ inputs.debug }}"
+        echo "Event Name:   ${DIAG_EVENT_NAME}"
+        echo "Pull Request: ${DIAG_PULL_REQUEST}"
+        echo "Base Ref:     ${DIAG_BASE_REF}"
+        echo "Lite Mode:    ${DIAG_LITE_MODE}"
+        echo "Debug Mode:   ${DIAG_DEBUG_MODE}"
         echo "---------------------------"
 
     # Send triggers to diff action
@@ -122,14 +133,16 @@ runs:
     - name: Validate oc login retry inputs
       if: steps.triggers.outputs.triggered == 'true'
       shell: bash
+      env:
+        OC_LOGIN_ATTEMPTS: ${{ inputs.oc_login_attempts }}
       run: |
-        if ! [[ "${{ inputs.oc_login_attempts }}" =~ ^[1-9][0-9]*$ ]]; then
+        if ! [[ "${OC_LOGIN_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]]; then
           echo "::error::oc_login_attempts must be a positive integer"
           exit 1
         fi
 
     - if: inputs.oc_version != '' && steps.triggers.outputs.triggered == 'true'
-      uses: bcgov/action-oc-runner@111868d1fc50db0a40417ba321d865ef5c931bbd # v1.7.0
+      uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
       with:
         oc_namespace: ${{ inputs.oc_namespace }}
         oc_token: ${{ inputs.oc_token }}
@@ -141,7 +154,7 @@ runs:
         login_attempts: ${{ inputs.oc_login_attempts }}
 
     - if: inputs.oc_version == '' && steps.triggers.outputs.triggered == 'true'
-      uses: bcgov/action-oc-runner@111868d1fc50db0a40417ba321d865ef5c931bbd # v1.7.0
+      uses: bcgov/action-oc-runner@09ecfc6141203585ee5fe055a2c6e02b33831971 # v1.7.1
       with:
         oc_namespace: ${{ inputs.oc_namespace }}
         oc_token: ${{ inputs.oc_token }}
@@ -152,32 +165,42 @@ runs:
         login_attempts: ${{ inputs.oc_login_attempts }}
 
     - if: steps.triggers.outputs.triggered == 'true'
+      id: process
       shell: bash
+      env:
+        FILE: ${{ inputs.file }}
+        PARAMETERS: ${{ inputs.parameters }}
+        LITE_MODE: ${{ inputs.lite_mode }}
+        DEBUG: ${{ inputs.debug }}
       run: |
         # Process template and variables
-        TEMPLATE="$(oc process -f ${{ inputs.file }} ${{ inputs.parameters }} --local)"
+        # Rendered templates hold secrets that log masking can miss (JSON escapes & < > etc.),
+        # so they only ever go to a private file; never to logs, GITHUB_ENV or outputs
+        umask 077
+        TEMPLATE_FILE="$(mktemp "${RUNNER_TEMP}/deployer-template.XXXXXX")"
+        echo "template_file=${TEMPLATE_FILE}" >> "${GITHUB_OUTPUT}"
+        # parameters is shell-parsed on purpose, as before: callers rely on quoting and on
+        # expanding their own env vars (e.g. -p HOST="$HOST"), so eval it into an array
+        eval "PARAMS=(${PARAMETERS})"
+        oc process -f "${FILE}" "${PARAMS[@]}" --local > "${TEMPLATE_FILE}"
 
         # Check for deprecated DeploymentConfig objects
-        DC_COUNT=$(echo "${TEMPLATE}" | jq '[.items[] | select(.kind=="DeploymentConfig")] | length')
+        DC_COUNT=$(jq '[.items[] | select(.kind=="DeploymentConfig")] | length' "${TEMPLATE_FILE}")
         if [ "${DC_COUNT}" -gt 0 ]; then
           echo "Error: DeploymentConfig objects are deprecated and no longer supported. Please use Deployment objects instead."
           exit 1
         fi
 
         # Clean any previous ImageStreams
-        for name in $(echo "${TEMPLATE}" | jq -r '.items[] | select(.kind=="ImageStream").metadata.name'); do
+        for name in $(jq -r '.items[] | select(.kind=="ImageStream").metadata.name' "${TEMPLATE_FILE}"); do
           oc delete imagestream ${name} --ignore-not-found
         done
 
         # Apply lite mode modifications for pull requests if triggered
-        if [[ "${{ inputs.lite_mode }}" == "true" ]]; then
-          if [[ "${{ inputs.debug }}" == "true" ]]; then
-            echo "DEBUG: Template BEFORE lite mode modifications:"
-            echo "${TEMPLATE}"
-          fi
-
+        if [[ "${LITE_MODE}" == "true" ]]; then
           echo "Applying lite mode modifications"
-          echo "${TEMPLATE}" > .template.json
+          LITE_FILE="$(mktemp "${RUNNER_TEMP}/deployer-template-lite.XXXXXX")"
+          trap 'rm -f "${LITE_FILE}"' EXIT
           # Replace strategy entirely: Recreate forbids a leftover rollingUpdate block.
           jq '
             .items |= map(select(.kind != "HorizontalPodAutoscaler" and .kind != "PodDisruptionBudget")) |
@@ -186,45 +209,52 @@ runs:
               then .spec.replicas = 1 | .spec.strategy = {"type": "Recreate"}
               else .
               end
-            )' .template.json > .template_lite.json
-          
-          if [ -s .template_lite.json ]; then
-            TEMPLATE=$(cat .template_lite.json)
+            )' "${TEMPLATE_FILE}" > "${LITE_FILE}"
+
+          if [ -s "${LITE_FILE}" ]; then
+            mv "${LITE_FILE}" "${TEMPLATE_FILE}"
           else
             echo "::error::Failed to apply lite mode modifications (jq output was empty)"
             exit 1
           fi
-          rm .template.json .template_lite.json
-
-          if [[ "${{ inputs.debug }}" == "true" ]]; then
-            echo "DEBUG: Template AFTER lite mode modifications:"
-            echo "${TEMPLATE}"
-          fi
         fi
 
-        # Store template in environment variable using heredoc format for multiline values
-        echo "TEMPLATE<<EOF" >> $GITHUB_ENV
-        echo "${TEMPLATE}" >> $GITHUB_ENV
-        echo "EOF" >> $GITHUB_ENV
+        # Debug: object kinds/names only, never contents
+        if [[ "${DEBUG}" == "true" ]]; then
+          echo "DEBUG: Objects to deploy:"
+          jq -r '.items[] | "\(.kind)/\(.metadata.name)"' "${TEMPLATE_FILE}"
+        fi
 
     - if: steps.triggers.outputs.triggered == 'true'
       shell: bash
+      env:
+        TEMPLATE_FILE: ${{ steps.process.outputs.template_file }}
+        OVERWRITE: ${{ inputs.overwrite }}
+        TIMEOUT: ${{ inputs.timeout || '15m' }}
       run: |
         # Expand for deployment steps
-        if [ "${{ inputs.overwrite }}" != "false" ]; then
+        if [ "${OVERWRITE}" != "false" ]; then
           echo "Overwrite=true; using oc apply"
-          oc apply --timeout=${{ inputs.timeout || '15m' }} -f - <<< "${TEMPLATE}"
+          oc apply --timeout="${TIMEOUT}" -f "${TEMPLATE_FILE}"
         else
           # Allow AlreadyExists errors and expected failures
           echo "Overwrite=false; using oc create"
-          (set +o pipefail; oc create -f - 2>&1 <<< "${TEMPLATE}" | sed 's/.*: //')
+          (set +o pipefail; oc create -f "${TEMPLATE_FILE}" 2>&1 | sed 's/.*: //')
         fi
 
         # Follow any active deployments
-        DEPLOYMENT=$(echo "${TEMPLATE}" | jq -r '.items[] | select(.kind=="Deployment").metadata.name //empty')
+        DEPLOYMENT=$(jq -r '.items[] | select(.kind=="Deployment").metadata.name //empty' "${TEMPLATE_FILE}")
         if [ ! -z "${DEPLOYMENT}" ]&&[ ! -z $(oc get deployment ${DEPLOYMENT} -o name --ignore-not-found) ]; then
           oc rollout status deployment/${DEPLOYMENT} -w
         fi
+
+    # Always runs (success, failure, cancellation); rm -f never fails
+    - name: Remove rendered template
+      if: always()
+      shell: bash
+      env:
+        TEMPLATE_FILE: ${{ steps.process.outputs.template_file }}
+      run: rm -f "${TEMPLATE_FILE}"
 
     # Action repo needs to be present for cleanup/tests
     - name: Checkout local repo to make sure action.yml is present
